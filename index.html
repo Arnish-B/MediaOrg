@@ -454,6 +454,12 @@ button.f:disabled{opacity:.45}
 .fch{font-size:11.5px;padding:5px 11px;border-radius:999px;white-space:nowrap;cursor:pointer;
   border:.5px solid rgba(255,255,255,.14);color:#9a988f;background:transparent}
 .fch.on{background:#2a2a32;color:#f2f1ee;border-color:#45454f}
+/* The shared-list "who put this forward" filter. Same chips as the library,
+   but it lives inside the sheet body, so it scrolls sideways on its own and
+   keeps the sheet's horizontal padding out of it. */
+.lfil{display:flex;gap:6px;overflow-x:auto;margin:-6px 0 12px;padding-bottom:2px;
+  -webkit-overflow-scrolling:touch}
+.lfil::-webkit-scrollbar{display:none}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:12px;padding:0 18px}
 .gcell{cursor:pointer}
 .gcell .gp{width:100%;aspect-ratio:2/3;border-radius:8px;background:#1b1b21;
@@ -1595,10 +1601,15 @@ document.addEventListener("keydown", function (e) {
 
 /* ---------------------------------------------------------------- sheets */
 
-function openSheet(title, html, footHTML) {
+/* `keepTop` is for sheets that repaint themselves in place — a confirm opening
+   inside a row, a filter changing, an undo note appearing. Those are not a new
+   sheet, and resetting the scroll throws the row the user is working on off the
+   screen. Callers pass the offset they want preserved; everyone else passes
+   nothing and gets the top, as before. */
+function openSheet(title, html, footHTML, keepTop) {
   el("shHead").querySelector("h2").textContent = title;
   el("shBody").innerHTML = html;
-  el("shBody").scrollTop = 0;
+  el("shBody").scrollTop = keepTop || 0;
   var f = el("shFoot");
   f.innerHTML = footHTML || "";
   f.className = footHTML ? "on" : "";
@@ -2040,6 +2051,23 @@ function listRows(keys, mode) {
 
 var listMode = "mutual";
 
+/* Who put a title on the shared list. The segment count stays the unfiltered
+   total — a filter that silently rewrites the tab it sits under is a filter you
+   cannot tell you have left on. "Only me" and "Only <them>" are exclusive: a
+   match belongs to neither, it belongs to "Both". */
+var sharedFilter = "all";
+
+function sharedSide(k) {
+  var mi = state.mine[k] || blank(), th = state.theirs[k] || blank();
+  if (mi.shared && th.shared) return "both";
+  return mi.shared ? "mine" : "theirs";
+}
+
+function applySharedFilter(keys) {
+  if (sharedFilter === "all") return keys;
+  return keys.filter(function (k) { return sharedSide(k) === sharedFilter; });
+}
+
 function keysFor(mode) {
   var keys = [], k;
   if (mode === "mutual") keys = mutualKeys();
@@ -2054,10 +2082,19 @@ function keysFor(mode) {
   return keys;
 }
 
-function showList(mode) {
+/* `toTop` is the explicit opt-in to start at the top: opening the sheet fresh,
+   or switching segments, where the list underneath is a different list. Every
+   other repaint — asking to pass, confirming it, keeping, undoing, changing the
+   who-filter — is the same list redrawn, so the scroll offset is captured once
+   here and handed to every paint of this call, including the interim "Loading…"
+   one, which collapses the body height and would otherwise zero it out. */
+function showList(mode, toTop) {
   listMode = mode || listMode;
+  var sheetOpen = el("sheet").classList.contains("on");
+  var keepTop = (sheetOpen && !toTop) ? el("shBody").scrollTop : 0;
   var keys = keysFor(listMode);
   var counts3 = [mutualKeys().length, keysFor("shared").length, keysFor("solo").length];
+  if (listMode === "shared") keys = applySharedFilter(keys);
   var seg = '<div class="seg">' +
     [["mutual", "Both", counts3[0]], ["shared", "Shared", counts3[1]], ["solo", "Only me", counts3[2]]]
       .map(function (p) {
@@ -2077,13 +2114,41 @@ function showList(mode) {
       '<b id="pUndo">Undo</b></div>';
   }
 
+  /* Counts on the chips are of the unfiltered shared set, so the user can see
+     what each filter would yield before committing to it. Built from the whole
+     set, not from `keys`, which is already filtered by the time we get here. */
+  var fil = "";
+  if (listMode === "shared") {
+    var all = keysFor("shared"), tally = { all: all.length, mine: 0, theirs: 0, both: 0 };
+    all.forEach(function (k) { tally[sharedSide(k)]++; });
+    fil = '<div class="lfil">' +
+      [["all", "Everyone"], ["both", "Both"], ["mine", "Only me"],
+       ["theirs", "Only " + otherName()]]
+        .map(function (p) {
+          return '<div class="fch' + (sharedFilter === p[0] ? " on" : "") +
+            '" data-sf="' + p[0] + '">' + esc(p[1]) +
+            (tally[p[0]] ? " " + tally[p[0]] : "") + "</div>";
+        }).join("") + "</div>";
+  }
+
   function paint(bodyHTML) {
-    openSheet("Lists", seg + note + bodyHTML);
+    openSheet("Lists", seg + fil + note + bodyHTML, null, keepTop);
     var body = el("shBody");
+    /* innerHTML has just been replaced, so the first scrollTop assignment can
+       land before layout has given the body its new height. Re-asserting it on
+       the next frame is cheap and makes the restore deterministic. */
+    if (keepTop) requestAnimationFrame(function () { body.scrollTop = keepTop; });
     Array.prototype.forEach.call(body.querySelectorAll(".sg"), function (n) {
       n.onclick = function () {
         passing = null; passedNote = null;
-        showList(n.dataset.m);
+        showList(n.dataset.m, true);
+      };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-sf]"), function (n) {
+      n.onclick = function () {
+        sharedFilter = n.getAttribute("data-sf");
+        passing = null;
+        showList(null, true);
       };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-ask]"), function (n) {
@@ -2119,10 +2184,16 @@ function showList(mode) {
   if (!keys.length) {
     paint('<p class="msg">' + (listMode === "mutual"
       ? "No matches yet. A title lands here once you have both swiped it right."
-      : "Nothing here yet.") + "</p>");
+      : listMode === "shared" && sharedFilter !== "all"
+        ? "Nothing on the shared list matches that filter."
+        : "Nothing here yet.") + "</p>");
     return;
   }
-  paint('<p class="msg">Loading…</p>');
+  /* Only show the interim state when something is actually being fetched;
+     otherwise the body collapses and re-expands for one frame on every
+     in-place repaint. */
+  var cached = keys.every(function (k) { return !!mediaCache[k]; });
+  if (!cached) paint('<p class="msg">Loading…</p>');
   loadMediaRows(keys).then(function () {
     paint(listRows(keys, listMode) + '<p class="credit">' + (listMode === "mutual"
       ? "Titles you have both swiped right. This is the list that decides what you watch together."
@@ -2817,7 +2888,7 @@ function setNav(which) {
 }
 el("pfX").onclick = function () { el("prof").classList.remove("on"); setNav("nvFeed"); counts(); };
 el("nvMe").onclick = function () { setNav("nvMe"); openProfile(); };
-el("nvLists").onclick = function () { setNav("nvLists"); showList(listMode); };
+el("nvLists").onclick = function () { setNav("nvLists"); showList(listMode, true); };
 el("nvLog").onclick = function () { setNav("nvLog"); openSearch(); };
 el("nvFeed").onclick = function () {
   setNav("nvFeed");
