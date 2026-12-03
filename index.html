@@ -293,6 +293,17 @@ h1{font-size:24px;line-height:1.18;font-weight:600;letter-spacing:-.022em}
 .lrow .pbx:active{background:rgba(240,149,149,.17);border-color:rgba(240,149,149,.42)}
 .lrow .pbx svg{width:15px;height:15px;stroke:#908e86;fill:none;stroke-width:1.75;
   stroke-linecap:round;stroke-linejoin:round}
+/* Seconding a one-sided proposal. Same footprint as the pass control and it
+   sits to its left: the affirmative action is the common one, but the
+   destructive one keeps the outer position it has always had, so neither
+   control moves under a thumb that already knows where it is. */
+.lrow .sbx{width:30px;height:30px;border-radius:50%;flex:0 0 30px;
+  background:rgba(29,158,117,.13);border:.5px solid rgba(93,202,165,.26);
+  display:flex;align-items:center;justify-content:center;cursor:pointer;
+  transition:background .15s,border-color .15s}
+.lrow .sbx:active{background:rgba(29,158,117,.3);border-color:rgba(93,202,165,.55)}
+.lrow .sbx svg{width:15px;height:15px;stroke:#9fe1cb;fill:none;stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round}
 .lrow.pz{gap:9px;animation:pzin .22s cubic-bezier(.2,.8,.2,1)}
 @keyframes pzin{from{background:rgba(240,149,149,.09)}to{background:transparent}}
 .lrow.pz .lt{font-size:12.5px;color:#cfcdc5;line-height:1.35}
@@ -804,6 +815,37 @@ function undoPass() {
       return p.hadSolo ? Promise.resolve() : dropFor(p.uid, p.key, "playlist_solo");
     })
     .then(function () { return dropFor(state.me.id, p.key, "passed").catch(function () {}); });
+}
+
+/* Seconding is the mirror of a pass, and the cheaper half of it: it writes one
+   row of your own and moves nothing that belongs to anyone else. That asymmetry
+   is the whole reason it needs no confirm and the pass does.
+
+   It is only ever offered on a title the other person put forward alone, which
+   is also the only direction that can be honest. Your own one-sided entries
+   carry no control here: making one of those a match would mean writing *their*
+   shared row, and RLS being open enough to allow that does not make inventing
+   someone's agreement a feature. They second yours from their own phone, where
+   your request shows up under the same filter and the same button. */
+var lastSecond = null;
+
+function secondIt(key) {
+  if (!state.me) return Promise.reject(new Error("no identity"));
+  var mi = mineOf(key);
+  if (mi.shared) return Promise.resolve();
+  lastSecond = { key: key };
+  mi.shared = true;
+  return writeFor(state.me.id, key, "playlist_shared");
+}
+
+/* Undo drops only the shared row. A solo row, if there is one, predates this
+   and is none of our business -- the same reasoning as lastPass.hadSolo. */
+function undoSecond() {
+  var s = lastSecond;
+  if (!s || !state.me) return Promise.resolve();
+  lastSecond = null;
+  mineOf(s.key).shared = false;
+  return dropFor(state.me.id, s.key, "playlist_shared");
 }
 
 function loadMediaRows(keys) {
@@ -1618,7 +1660,7 @@ function openSheet(title, html, footHTML, keepTop) {
   el("veil").classList.add("on");
 }
 function closeSheet() {
-  passing = null; passedNote = null;
+  passing = null; passedNote = null; secondedNote = null;
   el("sheet").classList.remove("on");
   el("veil").classList.remove("on");
   if (!el("prof").classList.contains("on") && typeof setNav === "function") setNav("nvFeed");
@@ -2007,10 +2049,13 @@ function canPass(k) {
   return !!(th.shared && !mi.shared && otherUser());
 }
 
-var passing = null, passedNote = null;
+var passing = null, passedNote = null, secondedNote = null;
 
 var RETURN_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
   '<path d="M9 5 4 10l5 5"></path><path d="M4 10h10a5 5 0 0 1 0 10h-3"></path></svg>';
+
+var AGREE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+  '<path d="M4 12.5 9.5 18 20 6.5"></path></svg>';
 
 function listRows(keys, mode) {
   return keys.map(function (k) {
@@ -2033,7 +2078,10 @@ function listRows(keys, mode) {
 
     var tail = "";
     if (mode === "shared" && canPass(k)) {
-      tail = '<button class="pbx" data-ask="' + esc(k) + '" aria-label="' +
+      tail = '<button class="sbx" data-second="' + esc(k) + '" aria-label="' +
+        esc("Add " + (rec.title || "this title") + " to the Both list") +
+        '">' + AGREE_ICON + "</button>" +
+        '<button class="pbx" data-ask="' + esc(k) + '" aria-label="' +
         esc("Hand " + (rec.title || "this title") + " back to " + otherName()) +
         '">' + RETURN_ICON + "</button>";
     } else if (mode === "solo" && th.passed) {
@@ -2114,6 +2162,16 @@ function showList(mode, toTop) {
       '<b id="pUndo">Undo</b></div>';
   }
 
+  /* Seconding gets the same note for the same reason: under the "Only <them>"
+     filter the row it applied to leaves the list the instant it becomes a
+     match, so without this the only feedback is a title vanishing. */
+  if (secondedNote && listMode === "shared" && lastSecond && lastSecond.key === secondedNote) {
+    var sr = mediaCache[secondedNote] || {};
+    note += '<div class="pnote"><span>' + esc(sr.title || "That title") +
+      " is a match — it is on Both now.</span>" +
+      '<b id="sUndo">Undo</b></div>';
+  }
+
   /* Counts on the chips are of the unfiltered shared set, so the user can see
      what each filter would yield before committing to it. Built from the whole
      set, not from `keys`, which is already filtered by the time we get here. */
@@ -2140,14 +2198,14 @@ function showList(mode, toTop) {
     if (keepTop) requestAnimationFrame(function () { body.scrollTop = keepTop; });
     Array.prototype.forEach.call(body.querySelectorAll(".sg"), function (n) {
       n.onclick = function () {
-        passing = null; passedNote = null;
+        passing = null; passedNote = null; secondedNote = null;
         showList(n.dataset.m, true);
       };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-sf]"), function (n) {
       n.onclick = function () {
         sharedFilter = n.getAttribute("data-sf");
-        passing = null;
+        passing = null; passedNote = null; secondedNote = null;
         showList(null, true);
       };
     });
@@ -2156,6 +2214,21 @@ function showList(mode, toTop) {
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-keep]"), function (n) {
       n.onclick = function () { passing = null; showList(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-second]"), function (n) {
+      n.onclick = function () {
+        var k = n.getAttribute("data-second");
+        passing = null; passedNote = null; secondedNote = k;
+        secondIt(k).catch(function (e) {
+          secondedNote = null;
+          mineOf(k).shared = false;
+          flash("so", "Not saved: " + e.message);
+          counts();
+          showList();
+        });
+        counts();
+        showList();
+      };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-pass]"), function (n) {
       n.onclick = function () {
@@ -2175,6 +2248,21 @@ function showList(mode, toTop) {
       u.onclick = function () {
         passedNote = null;
         undoPass().catch(function (e) { flash("so", "Not undone: " + e.message); });
+        counts();
+        showList();
+      };
+    }
+    var s = body.querySelector("#sUndo");
+    if (s) {
+      s.onclick = function () {
+        var k = lastSecond && lastSecond.key;
+        secondedNote = null;
+        undoSecond().catch(function (e) {
+          if (k) mineOf(k).shared = true;
+          flash("so", "Not undone: " + e.message);
+          counts();
+          showList();
+        });
         counts();
         showList();
       };
@@ -2199,9 +2287,10 @@ function showList(mode, toTop) {
       ? "Titles you have both swiped right. This is the list that decides what you watch together."
       : listMode === "shared"
         ? "Everything either of you put forward. One initial is a request; both is a match. " +
-          "A request only " + esc(otherName()) + " made can be handed back with the arrow: " +
-          "it leaves this list and stays on theirs, privately. Matches cannot — " +
-          "you already agreed."
+          "A request only " + esc(otherName()) + " made can be seconded with the tick, which " +
+          "makes it a match, or handed back with the arrow, which leaves this list and stays " +
+          "on theirs, privately. Your own requests carry neither: " + esc(otherName()) +
+          " seconds those from their own phone. Matches carry neither either — you already agreed."
         : "Yours alone. " + esc(otherName()) + " never sees this list.") + "</p>");
   });
 }
