@@ -293,6 +293,16 @@ h1{font-size:24px;line-height:1.18;font-weight:600;letter-spacing:-.022em}
 .lrow .pbx:active{background:rgba(240,149,149,.17);border-color:rgba(240,149,149,.42)}
 .lrow .pbx svg{width:15px;height:15px;stroke:#908e86;fill:none;stroke-width:1.75;
   stroke-linecap:round;stroke-linejoin:round}
+/* Removing a title from Both or from your own list. Shares .pbx's geometry and
+   its neutral resting state -- a destructive control should not shout from a
+   list you are merely reading -- and warms only on press. */
+.lrow .rbx{width:30px;height:30px;border-radius:50%;flex:0 0 30px;
+  background:rgba(255,255,255,.055);border:.5px solid rgba(255,255,255,.1);
+  display:flex;align-items:center;justify-content:center;cursor:pointer;
+  transition:background .15s,border-color .15s}
+.lrow .rbx:active{background:rgba(240,149,149,.17);border-color:rgba(240,149,149,.42)}
+.lrow .rbx svg{width:14px;height:14px;stroke:#908e86;fill:none;stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round}
 /* Seconding a one-sided proposal. Same footprint as the pass control and it
    sits to its left: the affirmative action is the common one, but the
    destructive one keeps the outer position it has always had, so neither
@@ -848,6 +858,46 @@ function undoSecond() {
   lastSecond = null;
   mineOf(s.key).shared = false;
   return dropFor(state.me.id, s.key, "playlist_shared");
+}
+
+/* Removing a title from a list you are on. Deliberately NOT offered on Shared,
+   which already has its own two verbs: seconding and the pass.
+
+   On your own list this is exactly what it looks like -- one row of yours goes.
+   On Both it is a withdrawal of *your* agreement, not a deletion of the title:
+   her shared row stays, so the match demotes to her one-sided request and
+   reappears in Shared with the tick and the arrow on it. Dropping her row too
+   would be deleting her data to tidy your own list, which decision 10 forbids
+   and no amount of "but I meant remove" makes honest. Say so in the confirm
+   rather than quietly doing the smaller thing.
+
+   Ratings, the watched mark and notes are untouched. Taking a title off a list
+   is not erasing that you saw it. */
+var lastRemove = null;
+
+function canRemove(k, mode) {
+  var mi = state.mine[k] || blank();
+  if (mode === "mutual") return !!(mi.shared && (state.theirs[k] || blank()).shared);
+  if (mode === "solo") return !!mi.solo;
+  return false;
+}
+
+function removeFrom(key, mode) {
+  if (!state.me) return Promise.reject(new Error("no identity"));
+  var kind = mode === "mutual" ? "playlist_shared" : "playlist_solo";
+  var mi = mineOf(key);
+  lastRemove = { key: key, mode: mode, kind: kind };
+  if (mode === "mutual") mi.shared = false; else mi.solo = false;
+  return dropFor(state.me.id, key, kind);
+}
+
+function undoRemove() {
+  var r = lastRemove;
+  if (!r || !state.me) return Promise.resolve();
+  lastRemove = null;
+  var mi = mineOf(r.key);
+  if (r.mode === "mutual") mi.shared = true; else mi.solo = true;
+  return writeFor(state.me.id, r.key, r.kind);
 }
 
 function loadMediaRows(keys) {
@@ -1770,6 +1820,7 @@ function openSheet(title, html, footHTML, keepTop) {
 }
 function closeSheet() {
   passing = null; passedNote = null; secondedNote = null;
+  removing = null; removedNote = null;
   el("sheet").classList.remove("on");
   el("veil").classList.remove("on");
   if (!el("prof").classList.contains("on") && typeof setNav === "function") setNav("nvFeed");
@@ -2159,12 +2210,16 @@ function canPass(k) {
 }
 
 var passing = null, passedNote = null, secondedNote = null;
+var removing = null, removedNote = null;
 
 var RETURN_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
   '<path d="M9 5 4 10l5 5"></path><path d="M4 10h10a5 5 0 0 1 0 10h-3"></path></svg>';
 
 var AGREE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
   '<path d="M4 12.5 9.5 18 20 6.5"></path></svg>';
+
+var REMOVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+  '<path d="M6 6l12 12"></path><path d="M18 6L6 18"></path></svg>';
 
 function listRows(keys, mode) {
   return keys.map(function (k) {
@@ -2185,6 +2240,24 @@ function listRows(keys, mode) {
         '<button class="pbtn go" data-pass="' + esc(k) + '">Pass</button></div>';
     }
 
+    /* Same takeover as the pass confirm, and the same reason: the title stays
+       under your thumb while you decide. The wording differs because the
+       consequence differs -- on Both the title survives as her request, and a
+       confirm that did not say so would be describing a deletion it is not
+       performing. */
+    if (removing === k && canRemove(k, mode)) {
+      var mutual = mode === "mutual";
+      return '<div class="lrow pz">' + poster +
+        '<div class="lt">' + (mutual ? "Remove from Both?" : "Remove from your own list?") +
+        "<span>" + (mutual
+          ? "Stops being a match. It stays as " + esc(otherName()) + "'s request under " +
+            "Shared, where you can second it again or hand it back."
+          : esc(otherName()) + " never saw this list. Your rating and watched mark stay.") +
+        "</span></div>" +
+        '<button class="pbtn" data-rkeep="' + esc(k) + '">Keep</button>' +
+        '<button class="pbtn go" data-remove="' + esc(k) + '">Remove</button></div>';
+    }
+
     var tail = "";
     if (mode === "shared" && canPass(k)) {
       tail = '<button class="sbx" data-second="' + esc(k) + '" aria-label="' +
@@ -2193,8 +2266,16 @@ function listRows(keys, mode) {
         '<button class="pbx" data-ask="' + esc(k) + '" aria-label="' +
         esc("Hand " + (rec.title || "this title") + " back to " + otherName()) +
         '">' + RETURN_ICON + "</button>";
-    } else if (mode === "solo" && th.passed) {
-      tail = '<span class="ptag">' + esc(otherName()) + " passed</span>";
+    } else {
+      if (mode === "solo" && th.passed) {
+        tail = '<span class="ptag">' + esc(otherName()) + " passed</span>";
+      }
+      if (canRemove(k, mode)) {
+        tail += '<button class="rbx" data-rask="' + esc(k) + '" aria-label="' +
+          esc("Remove " + (rec.title || "this title") + " from " +
+              (mode === "mutual" ? "the Both list" : "your own list")) +
+          '">' + REMOVE_ICON + "</button>";
+      }
     }
 
     return '<div class="lrow tap" data-open="' + esc(k) + '" role="button" tabindex="0">' + poster +
@@ -2285,26 +2366,33 @@ function showList(mode, toTop) {
           p[1] + (p[2] ? " " + p[2] : "") + "</div>";
       }).join("") + "</div>";
 
-  /* The undo lives in the list rather than in a timed toast. A pass moves data
-     that belongs to someone else, and a five-second window to take it back is a
-     race the user loses every time they look away from the phone. This note
-     stays until the sheet closes or the segment changes. */
-  var note = "";
-  if (passedNote && listMode === "shared" && lastPass && lastPass.key === passedNote) {
-    var pr = mediaCache[passedNote] || {};
-    note = '<div class="pnote"><span>' + esc(pr.title || "That title") +
-      " is now on " + esc(otherName()) + "'s own list.</span>" +
-      '<b id="pUndo">Undo</b></div>';
+  /* The undo lives in the list rather than in a timed toast. Every one of these
+     actions either moves data that belongs to someone else or makes a row leave
+     the list it was acted on, and a five-second window to take it back is a
+     race the user loses every time they look away from the phone. These notes
+     stay until the sheet closes or the view changes.
+
+     `text` is already escaped by the caller -- it interpolates otherName() --
+     so the helper escapes only the title it supplies itself. */
+  function undoNote(key, last, text, id) {
+    if (!key || !last || last.key !== key) return "";
+    var r = mediaCache[key] || {};
+    return '<div class="pnote"><span>' + esc(r.title || "That title") + " " + text +
+      '</span><b id="' + id + '">Undo</b></div>';
   }
 
-  /* Seconding gets the same note for the same reason: under the "Only <them>"
-     filter the row it applied to leaves the list the instant it becomes a
-     match, so without this the only feedback is a title vanishing. */
-  if (secondedNote && listMode === "shared" && lastSecond && lastSecond.key === secondedNote) {
-    var sr = mediaCache[secondedNote] || {};
-    note += '<div class="pnote"><span>' + esc(sr.title || "That title") +
-      " is a match — it is on Both now.</span>" +
-      '<b id="sUndo">Undo</b></div>';
+  var note = "";
+  if (listMode === "shared") {
+    note += undoNote(passedNote, lastPass,
+      "is now on " + esc(otherName()) + "'s own list.", "pUndo");
+    // Under the "Only <them>" filter a seconded row leaves the list the instant
+    // it becomes a match, so without this the only feedback is a disappearance.
+    note += undoNote(secondedNote, lastSecond, "is a match — it is on Both now.", "sUndo");
+  }
+  if (lastRemove && lastRemove.mode === listMode) {
+    note += undoNote(removedNote, lastRemove, listMode === "mutual"
+      ? "is no longer a match. It is " + esc(otherName()) + "'s request now."
+      : "is off your own list.", "rUndo");
   }
 
   /* Counts on the chips are of the unfiltered shared set, so the user can see
@@ -2334,6 +2422,7 @@ function showList(mode, toTop) {
     Array.prototype.forEach.call(body.querySelectorAll(".sg"), function (n) {
       n.onclick = function () {
         passing = null; passedNote = null; secondedNote = null;
+        removing = null; removedNote = null;
         showList(n.dataset.m, true);
       };
     });
@@ -2341,6 +2430,7 @@ function showList(mode, toTop) {
       n.onclick = function () {
         kindFilter = n.getAttribute("data-kf");
         passing = null; passedNote = null; secondedNote = null;
+        removing = null; removedNote = null;
         showList(null, true);
       };
     });
@@ -2348,6 +2438,7 @@ function showList(mode, toTop) {
       n.onclick = function () {
         sharedFilter = n.getAttribute("data-sf");
         passing = null; passedNote = null; secondedNote = null;
+        removing = null; removedNote = null;
         showList(null, true);
       };
     });
@@ -2356,6 +2447,28 @@ function showList(mode, toTop) {
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-keep]"), function (n) {
       n.onclick = function () { passing = null; showList(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-rask]"), function (n) {
+      n.onclick = function () { removing = n.getAttribute("data-rask"); showList(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-rkeep]"), function (n) {
+      n.onclick = function () { removing = null; showList(); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-remove]"), function (n) {
+      n.onclick = function () {
+        var k = n.getAttribute("data-remove"), mode = listMode;
+        removing = null; passedNote = null; secondedNote = null; removedNote = k;
+        removeFrom(k, mode).catch(function (e) {
+          removedNote = null;
+          var mi = mineOf(k);
+          if (mode === "mutual") mi.shared = true; else mi.solo = true;
+          flash("so", "Not removed: " + e.message);
+          counts();
+          showList();
+        });
+        counts();
+        showList();
+      };
     });
     /* The row navigates; the controls on it do not. A tick or an arrow is a
        decision about the title, not a request to read it, and both sit inside
@@ -2404,6 +2517,21 @@ function showList(mode, toTop) {
       u.onclick = function () {
         passedNote = null;
         undoPass().catch(function (e) { flash("so", "Not undone: " + e.message); });
+        counts();
+        showList();
+      };
+    }
+    var r = body.querySelector("#rUndo");
+    if (r) {
+      r.onclick = function () {
+        var k = lastRemove && lastRemove.key, mode = lastRemove && lastRemove.mode;
+        removedNote = null;
+        undoRemove().catch(function (e) {
+          if (k) { var mi = mineOf(k); if (mode === "mutual") mi.shared = false; else mi.solo = false; }
+          flash("so", "Not undone: " + e.message);
+          counts();
+          showList();
+        });
         counts();
         showList();
       };
