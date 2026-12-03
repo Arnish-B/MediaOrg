@@ -2225,6 +2225,32 @@ function applySharedFilter(keys) {
   return keys.filter(function (k) { return sharedSide(k) === sharedFilter; });
 }
 
+/* The kinds the adapters actually emit: movie, show, anime, anime film. A map
+   rather than a hardcoded list of chips, so a source that one day emits a new
+   kind shows up as itself -- merely capitalised -- instead of silently
+   dropping out of every filter row. */
+var KIND_LABEL = { movie: "Films", show: "Shows", anime: "Anime", "anime film": "Anime films" };
+
+function kindLabel(k) {
+  if (KIND_LABEL[k]) return KIND_LABEL[k];
+  return k ? k.charAt(0).toUpperCase() + k.slice(1) : "Other";
+}
+
+/* Shared across the three segments on purpose -- "show me the shows" is a mood
+   that outlasts a tab switch -- but reset in showList whenever the chosen kind
+   is absent from the segment you have landed on, so it can never strand you in
+   front of an empty list with no chip on screen to explain it. */
+var kindFilter = "all";
+
+function kindsIn(keys) {
+  var seen = {};
+  keys.forEach(function (k) {
+    var c = (mediaCache[k] || {}).kind;
+    if (c) seen[c] = (seen[c] || 0) + 1;
+  });
+  return seen;
+}
+
 function keysFor(mode) {
   var keys = [], k;
   if (mode === "mutual") keys = mutualKeys();
@@ -2298,8 +2324,8 @@ function showList(mode, toTop) {
         }).join("") + "</div>";
   }
 
-  function paint(bodyHTML) {
-    openSheet("Lists", seg + fil + note + bodyHTML, null, keepTop);
+  function paint(bodyHTML, kindRow) {
+    openSheet("Lists", seg + fil + (kindRow || "") + note + bodyHTML, null, keepTop);
     var body = el("shBody");
     /* innerHTML has just been replaced, so the first scrollTop assignment can
        land before layout has given the body its new height. Re-asserting it on
@@ -2309,6 +2335,13 @@ function showList(mode, toTop) {
       n.onclick = function () {
         passing = null; passedNote = null; secondedNote = null;
         showList(n.dataset.m, true);
+      };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-kf]"), function (n) {
+      n.onclick = function () {
+        kindFilter = n.getAttribute("data-kf");
+        passing = null; passedNote = null; secondedNote = null;
+        showList(null, true);
       };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-sf]"), function (n) {
@@ -2406,7 +2439,36 @@ function showList(mode, toTop) {
   var cached = keys.every(function (k) { return !!mediaCache[k]; });
   if (!cached) paint('<p class="msg">Loading…</p>');
   loadMediaRows(keys).then(function () {
-    paint(listRows(keys, listMode) + '<p class="credit">' + (listMode === "mutual"
+    /* Kind is a property of the media row, not of the interaction, so none of
+       this can be computed before the rows are in -- which is why it lives
+       here and not up with the author chips. Counts are of what survived the
+       author filter above, so the two rows nest outer-to-inner exactly as they
+       read down the screen. */
+    var present = kindsIn(keys);
+    if (kindFilter !== "all" && !present[kindFilter]) kindFilter = "all";
+    var kindsHere = Object.keys(present).sort();
+    var kindRow = "";
+    // One kind is not a choice. A row of chips offering it would be furniture.
+    if (kindsHere.length > 1) {
+      kindRow = '<div class="lfil">' +
+        [["all", "All types", keys.length]].concat(kindsHere.map(function (c) {
+          return [c, kindLabel(c), present[c]];
+        })).map(function (p) {
+          return '<div class="fch' + (kindFilter === p[0] ? " on" : "") +
+            '" data-kf="' + esc(p[0]) + '">' + esc(p[1]) + " " + p[2] + "</div>";
+        }).join("") + "</div>";
+    }
+    var show = kindFilter === "all" ? keys : keys.filter(function (k) {
+      return (mediaCache[k] || {}).kind === kindFilter;
+    });
+    /* Reachable only by a race -- the chips are built from this same set -- but
+       an empty list with a live chip row still needs a sentence rather than a
+       blank panel. */
+    if (!show.length) {
+      paint('<p class="msg">Nothing of that type on this list.</p>', kindRow);
+      return;
+    }
+    paint(listRows(show, listMode) + '<p class="credit">' + (listMode === "mutual"
       ? "Titles you have both swiped right. This is the list that decides what you watch together."
       : listMode === "shared"
         ? "Everything either of you put forward. One initial is a request; both is a match. " +
@@ -2414,7 +2476,7 @@ function showList(mode, toTop) {
           "makes it a match, or handed back with the arrow, which leaves this list and stays " +
           "on theirs, privately. Your own requests carry neither: " + esc(otherName()) +
           " seconds those from their own phone. Matches carry neither either — you already agreed."
-        : "Yours alone. " + esc(otherName()) + " never sees this list.") + "</p>");
+        : "Yours alone. " + esc(otherName()) + " never sees this list.") + "</p>", kindRow);
   });
 }
 
@@ -2984,7 +3046,7 @@ function renderLibrary() {
   }
   var f = libFilter;
   var typeChips = ["all"].concat(Object.keys(kinds).sort())
-    .map(function (t) { return chipRow("type:" + t, t === "all" ? "All types" : t, f.type === t); }).join("");
+    .map(function (t) { return chipRow("type:" + t, t === "all" ? "All types" : kindLabel(t), f.type === t); }).join("");
   var listChips = [["all", "Everything"], ["both", "Both want"], ["shared", "Shared"],
                    ["solo", "Only me"], ["rated", "Rated"], ["watched", "Watched"], ["note", "With a note"]]
     .map(function (p) { return chipRow("list:" + p[0], p[1], f.list === p[0]); }).join("");
