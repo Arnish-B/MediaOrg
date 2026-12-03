@@ -329,6 +329,8 @@ h1{font-size:24px;line-height:1.18;font-weight:600;letter-spacing:-.022em}
   .yl{transition-delay:0ms!important}
   .lrow.pz,.pnote{animation:none}
 }
+.lrow.tap{cursor:pointer}
+.lrow.tap:active{background:rgba(255,255,255,.035)}
 .lrow{display:flex;align-items:center;gap:11px;padding:10px 0;
   border-bottom:.5px solid rgba(255,255,255,.06)}
 .lrow .th{width:38px;height:56px;border-radius:5px;background:#1b1b21;flex:0 0 38px;
@@ -1215,30 +1217,39 @@ function refill() {
 
 /* --------------------------------------------------- detail: cast, seasons */
 
+/* One request serves two callers. Rehydrating a tapped list row needs the
+   title record; the card then needs cast, seasons, tagline and runtime from
+   the same endpoint. Extracting the mapping lets `hydrate` ask once, with this
+   append, and prime state.detail so detailFor finds it already there -- rather
+   than both of them fetching tmdb/<kind>/<id> a beat apart. */
+var TMDB_APPEND = "credits,external_ids";
+
+function tmdbDetail(d) {
+  var cast = ((d.credits && d.credits.cast) || []).slice(0, 40).map(function (c) {
+    return { name: c.name, character: c.character || "",
+      img: c.profile_path ? IMG_S + c.profile_path : null,
+      pop: c.popularity || 0, billing: (c.order == null ? 999 : c.order) + 1 };
+  });
+  cast.sort(function (a, b) { return b.pop - a.pop; });
+  cast = cast.slice(0, 24).map(function (c, n) { c.rank = n + 1; return c; });
+  var seasons = (d.seasons || []).filter(function (s) { return s.season_number > 0; })
+    .map(function (s) {
+      return { number: s.season_number, name: s.name || ("Season " + s.season_number),
+        poster: s.poster_path ? IMG_S + s.poster_path : null, episodes: s.episode_count,
+        summary: (s.overview || "").trim(), year: s.air_date ? s.air_date.slice(0, 4) : null };
+    });
+  return { cast: cast, seasons: seasons, imdb: d.external_ids ? d.external_ids.imdb_id : null,
+    tagline: d.tagline || null,
+    runtime: d.runtime || (d.episode_run_time && d.episode_run_time[0]) || null,
+    ranked: "popularity" };
+}
+
 function detailFor(item) {
   if (state.detail[item.key]) return Promise.resolve(state.detail[item.key]);
   var p;
   if (item.source === "tmdb") {
-    p = tmdb(item.sourceKind + "/" + item.sourceId, { append_to_response: "credits,external_ids" })
-      .then(function (d) {
-        var cast = ((d.credits && d.credits.cast) || []).slice(0, 40).map(function (c) {
-          return { name: c.name, character: c.character || "",
-            img: c.profile_path ? IMG_S + c.profile_path : null,
-            pop: c.popularity || 0, billing: (c.order == null ? 999 : c.order) + 1 };
-        });
-        cast.sort(function (a, b) { return b.pop - a.pop; });
-        cast = cast.slice(0, 24).map(function (c, n) { c.rank = n + 1; return c; });
-        var seasons = (d.seasons || []).filter(function (s) { return s.season_number > 0; })
-          .map(function (s) {
-            return { number: s.season_number, name: s.name || ("Season " + s.season_number),
-              poster: s.poster_path ? IMG_S + s.poster_path : null, episodes: s.episode_count,
-              summary: (s.overview || "").trim(), year: s.air_date ? s.air_date.slice(0, 4) : null };
-          });
-        return { cast: cast, seasons: seasons, imdb: d.external_ids ? d.external_ids.imdb_id : null,
-          tagline: d.tagline || null,
-          runtime: d.runtime || (d.episode_run_time && d.episode_run_time[0]) || null,
-          ranked: "popularity" };
-      });
+    p = tmdb(item.sourceKind + "/" + item.sourceId, { append_to_response: TMDB_APPEND })
+      .then(tmdbDetail);
   } else if (item.source === "tvmaze") {
     p = getJSON("https://api.tvmaze.com/shows/" + item.sourceId + "?embed[]=cast&embed[]=seasons")
       .then(function (d) {
@@ -1274,6 +1285,99 @@ function detailFor(item) {
   }
   return p.then(function (d) { state.detail[item.key] = d; return d; })
     .catch(function () { var d = { cast: [], seasons: [], failed: true }; state.detail[item.key] = d; return d; });
+}
+
+/* --------------------------------------------------------- rehydration */
+
+/* `media` is a thin snapshot -- key, title, year, poster, genres -- and was
+   never meant to render a card: it has no synopsis and no source coordinates.
+   A tapped list row therefore has to be rebuilt from its own source and run
+   back through the very adapter the feed uses. Anything less produces a card
+   that merely resembles the one you would have reached by scrolling, and the
+   difference shows up precisely where it is least welcome, in the text.
+
+   The composite key carries the coordinates: `tmdb:movie:1234`, `tvmaze:82`,
+   `mal:52991`. That is the whole reason it is composite. */
+function parseKey(key) {
+  var p = String(key || "").split(":");
+  if (p[0] === "tmdb" && p[1] && p[2]) return { source: "tmdb", sourceKind: p[1], sourceId: p[2] };
+  if (p[0] === "tvmaze" && p[1]) return { source: "tvmaze", sourceId: p[1] };
+  if (p[0] === "mal" && p[1]) return { source: "mal", sourceId: p[1] };
+  return null;
+}
+
+/* Enough of an item to paint the poster, title, year and genres immediately,
+   which is most of a card. `_loading` suppresses the "No synopsis available."
+   fallback: a blank gap for one network hop is honest, and that sentence is
+   not -- it is a claim about the source, not about our own latency. */
+function thinItem(key) {
+  var rec = mediaCache[key] || {}, id = parseKey(key) || {};
+  return { key: key, source: id.source || rec.source || null,
+    sourceKind: id.sourceKind || null, sourceId: id.sourceId || null,
+    kind: rec.kind || "title", title: rec.title || key, tagline: null,
+    year: rec.year || null, poster: rec.poster || null,
+    genres: rec.genres || [], runtime: null, descShort: "", descLong: "",
+    thin: false, imdb: null, ratings: {}, extra: null, _loading: true };
+}
+
+function hydrate(key) {
+  var id = parseKey(key);
+  var p;
+  if (id && id.source === "tmdb" && worker) {
+    p = tmdb(id.sourceKind + "/" + id.sourceId,
+             { language: "en-US", append_to_response: TMDB_APPEND }).then(function (d) {
+      // The detail endpoint returns genres as objects where search returns
+      // ids. Normalise before the adapter so genreNames keeps working off the
+      // one cached map, rather than teaching the adapter a second shape.
+      d.genre_ids = (d.genres || []).map(function (g) { return g.id; });
+      // Same payload, second consumer: prime the cache detailFor reads so the
+      // card does not re-request what we are already holding.
+      if (!state.detail[key]) state.detail[key] = tmdbDetail(d);
+      return id.sourceKind === "tv" ? fromTmdbTv(d) : fromTmdbMovie(d);
+    });
+  } else if (id && id.source === "tvmaze") {
+    p = getJSON("https://api.tvmaze.com/shows/" + id.sourceId).then(fromTvmaze);
+  } else if (id && id.source === "mal") {
+    p = gJikan()
+      .then(function () { return getJSON("https://api.jikan.moe/v4/anime/" + id.sourceId); })
+      .then(function (j) { return fromJikan(j.data || {}); });
+  } else {
+    return Promise.resolve(null);
+  }
+  return p.catch(function () { return null; });
+}
+
+/* Open a title from a list as though it had come up in the feed. Instant jump
+   on the thin item, upgraded in place when the real record lands -- a phone
+   wants the response now and the paragraph a moment later, not both in half a
+   second's silence. A title already in the queue is already a full item, so
+   the common case costs no request at all. */
+function openTitle(key) {
+  if (!key) return;
+  for (var n = 0; n < state.queue.length; n++) {
+    if (state.queue[n].key === key) { jumpTo(state.queue[n]); return; }
+  }
+  jumpTo(thinItem(key));
+  hydrate(key).then(function (it) {
+    var at = -1;
+    for (var m = 0; m < state.queue.length; m++) {
+      if (state.queue[m].key === key) { at = m; break; }
+    }
+    if (at < 0) return;
+    // A failed hydration clears the flag rather than leaving the card claiming
+    // to be loading for the rest of the session: the next render falls back to
+    // ordinary behaviour, synopsis fallback and cast fetch included.
+    if (it) state.queue[at] = it;
+    else delete state.queue[at]._loading;
+    cacheFeed();
+    // Only redraw if they are still on that card and have not opened the
+    // description -- renderWindow collapses it, and yanking a paragraph shut
+    // under someone reading it is worse than a late repaint.
+    if (state.i === at && !state.expanded) {
+      nodes.forEach(function (nd) { if (nd._key === key) nd._key = null; });
+      renderWindow();
+    }
+  });
 }
 
 /* ---------------------------------------------------------------- render */
@@ -1315,7 +1419,8 @@ function cardHTML(it) {
       '<div class="meta metaLine">' + bits.join("") + "</div>" +
       '<div class="chips">' + chipsFor(it) + "</div>" +
       '<div class="desc">' +
-        '<p class="short">' + esc(it.descShort || "No synopsis available.") + "</p>" +
+        '<p class="short">' +
+          esc(it.descShort || (it._loading ? "" : "No synopsis available.")) + "</p>" +
         '<div class="long">' + longHTML + "</div>" + note +
         '<div class="seasonsLbl">Seasons</div>' +
         '<div class="seasons"></div>' +
@@ -1395,6 +1500,10 @@ function fillNode(node, it) {
   node._key = it.key;
   node.innerHTML = cardHTML(it);
   bindDesc(node);
+  // A placeholder awaiting rehydration is about to be replaced wholesale, so
+  // fetching cast and seasons for it would be a second request for a record
+  // already in flight -- see openTitle.
+  if (it._loading) return;
   var have = state.detail[it.key];
   if (have) paintDetail(node, it, have);
   else detailFor(it).then(function (d) { paintDetail(node, it, d); });
@@ -2088,7 +2197,7 @@ function listRows(keys, mode) {
       tail = '<span class="ptag">' + esc(otherName()) + " passed</span>";
     }
 
-    return '<div class="lrow">' + poster +
+    return '<div class="lrow tap" data-open="' + esc(k) + '" role="button" tabindex="0">' + poster +
       '<div class="lt">' + esc(rec.title || k) +
       (mi.rating != null ? ' <span style="color:#5dcaa5;font-size:12px">' +
         mi.rating.toFixed(1) + "</span>" : "") +
@@ -2214,6 +2323,20 @@ function showList(mode, toTop) {
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-keep]"), function (n) {
       n.onclick = function () { passing = null; showList(); };
+    });
+    /* The row navigates; the controls on it do not. A tick or an arrow is a
+       decision about the title, not a request to read it, and both sit inside
+       the row they act on. */
+    Array.prototype.forEach.call(body.querySelectorAll("[data-open]"), function (n) {
+      n.onclick = function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+        openTitle(n.getAttribute("data-open"));
+      };
+      n.onkeydown = function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        ev.preventDefault();
+        openTitle(n.getAttribute("data-open"));
+      };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-second]"), function (n) {
       n.onclick = function () {
@@ -2811,11 +2934,15 @@ function bindTiles() {
         '<p class="msg">' + (rec.year ? rec.year + " · " : "") + esc(rec.kind || "") + "</p>" +
         (lines.length ? '<p class="msg">' + esc(lines.join(". ")) + ".</p>" : "") +
         (mi.note ? '<p class="short" style="margin-top:14px">' + esc(mi.note) + "</p>" : "") +
+        '<button class="logb pri" id="tOpen" style="margin-top:14px;width:100%">Open in the feed</button>' +
         shelfPicker(k, mi.rating) +
-        '<p class="credit">Dragging the poster does the same thing. This list is here because a ' +
-        "drag is not available to everyone, and because a precise score is easier to pick than to " +
-        "aim at. Anything else about the title still changes from the feed.</p>");
+        '<p class="credit">Dragging the poster does the same thing as the shelf list. That list is ' +
+        "here because a drag is not available to everyone, and because a precise score is easier " +
+        "to pick than to aim at. Everything else about the title changes from the feed, which is " +
+        "what the button above goes to.</p>");
       bindShelfPicker(k);
+      var ob = el("sheet").querySelector("#tOpen");
+      if (ob) ob.onclick = function () { openTitle(k); };
     };
   });
 }
@@ -3096,7 +3223,10 @@ function cacheFeed() {
         kind: it.kind, title: it.title, tagline: it.tagline, year: it.year, poster: it.poster,
         genres: it.genres || [], _gids: it._gids || null, runtime: it.runtime,
         descShort: it.descShort, descLong: it.descLong, thin: it.thin, imdb: it.imdb,
-        ratings: it.ratings || {}, extra: it.extra };
+        ratings: it.ratings || {}, extra: it.extra,
+        // Survives the cache so a restored, not-yet-hydrated card still shows
+        // a blank gap rather than claiming the source has no synopsis.
+        _loading: it._loading || undefined };
     });
     localStorage.setItem(K_FEED, JSON.stringify({ i: state.i - from, q: slim }));
   } catch (e) {}
