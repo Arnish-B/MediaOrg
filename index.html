@@ -1148,10 +1148,40 @@ function genreNames(ids, kind) {
   var map = state.genres[kind] || {};
   return (ids || []).map(function (id) { return map[id]; }).filter(Boolean);
 }
+/* TMDB has no "anime" kind -- an anime series is a `tv` record and an anime
+   film is a `movie` record, both carrying the Animation genre like any other.
+   So the adapters have to decide, or every anime either of us swipes from the
+   feed is stored as an ordinary film or show and the Anime chip never sees it.
+
+   The rule here is deliberately the cheap half of the one in
+   `fix-anime-kind.js`: Animation plus a Japanese origin signal. A search
+   result carries `genre_ids`, `original_language` and (for tv)
+   `origin_country`, and nothing else useful -- TMDB's own `anime` keyword
+   needs a detail call with append_to_response, which is a request we are not
+   going to make per card on the way into the feed. The script is where the
+   full rule and the contested cases live; this is the version that runs on
+   data already in hand.
+
+   Animated-and-not-Japanese is left alone on purpose. Arcane and Spider-Verse
+   are not anime, and a false positive on a shelf you look at daily costs more
+   than a miss the script will catch later. */
+function tmdbIsAnime(r) {
+  /* Search returns `genre_ids`, detail returns `genres` as objects, and an
+     empty array of the first is truthy -- so read both rather than preferring
+     one and letting `genre_ids: []` mask a populated `genres`. */
+  var ids = (r.genre_ids || []).concat((r.genres || []).map(function (g) { return g.id; }));
+  if (ids.indexOf(16) < 0) return false;
+  if (r.original_language === "ja") return true;
+  var cc = [].concat(r.origin_country || [])
+    .concat((r.production_countries || []).map(function (c) { return c.iso_3166_1; }));
+  return cc.indexOf("JP") >= 0;
+}
+
 function fromTmdbMovie(m) {
   var full = (m.overview || "").trim();
   return { key: "tmdb:movie:" + m.id, source: "tmdb", sourceKind: "movie", sourceId: m.id,
-    kind: "movie", title: m.title || m.original_title, tagline: null,
+    kind: tmdbIsAnime(m) ? "anime film" : "movie",
+    title: m.title || m.original_title, tagline: null,
     year: m.release_date ? parseInt(m.release_date.slice(0, 4), 10) : null,
     poster: m.poster_path ? IMG + m.poster_path : null,
     genres: genreNames(m.genre_ids, "movie"), _gids: m.genre_ids || null, runtime: null,
@@ -1162,7 +1192,8 @@ function fromTmdbMovie(m) {
 function fromTmdbTv(t) {
   var full = (t.overview || "").trim();
   return { key: "tmdb:tv:" + t.id, source: "tmdb", sourceKind: "tv", sourceId: t.id,
-    kind: "show", title: t.name || t.original_name, tagline: null,
+    kind: tmdbIsAnime(t) ? "anime" : "show",
+    title: t.name || t.original_name, tagline: null,
     year: t.first_air_date ? parseInt(t.first_air_date.slice(0, 4), 10) : null,
     poster: t.poster_path ? IMG + t.poster_path : null,
     genres: genreNames(t.genre_ids, "tv"), _gids: t.genre_ids || null, runtime: null,
@@ -1172,7 +1203,11 @@ function fromTmdbTv(t) {
 }
 function fromTvmaze(s) {
   var full = strip(s.summary);
-  return { key: "tvmaze:" + s.id, source: "tvmaze", sourceId: s.id, kind: "show",
+  // TVMaze is the no-worker fallback and carries an explicit Anime genre, so
+  // it needs no heuristic -- just the courtesy of reading what it says.
+  var gs = (s.genres || []).map(function (x) { return String(x).toLowerCase(); });
+  return { key: "tvmaze:" + s.id, source: "tvmaze", sourceId: s.id,
+    kind: gs.indexOf("anime") >= 0 ? "anime" : "show",
     title: s.name, tagline: null,
     year: s.premiered ? parseInt(s.premiered.slice(0, 4), 10) : null,
     poster: s.image ? (s.image.original || s.image.medium) : null,
