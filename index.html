@@ -483,6 +483,15 @@ button.f:disabled{opacity:.45}
 .lfil{display:flex;gap:6px;overflow-x:auto;margin:-6px 0 12px;padding-bottom:2px;
   -webkit-overflow-scrolling:touch}
 .lfil::-webkit-scrollbar{display:none}
+/* The genre disclosure wraps rather than scrolling sideways. A second
+   horizontal scroller inside a vertically scrolling sheet is a gesture
+   collision, and twenty genres hidden off the right edge are twenty genres
+   nobody finds. Expanded, every one of them is on screen at once. */
+.gfil{display:flex;flex-wrap:wrap;gap:6px;margin:-6px 0 12px}
+/* A type with nothing in it stays on the row so the taxonomy never shifts
+   under a thumb, but it is plainly not a thing you can press. */
+.fch.off{opacity:.34;cursor:default}
+.fch.clr{color:#d98a7a;border-color:rgba(217,138,122,.3)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:12px;padding:0 18px}
 .gcell{cursor:pointer}
 .gcell .gp{width:100%;aspect-ratio:2/3;border-radius:8px;background:#1b1b21;
@@ -2293,7 +2302,7 @@ var listMode = "mutual";
    total — a filter that silently rewrites the tab it sits under is a filter you
    cannot tell you have left on. "Only me" and "Only <them>" are exclusive: a
    match belongs to neither, it belongs to "Both". */
-var sharedFilter = "all";
+var authorPick = {};
 
 function sharedSide(k) {
   var mi = state.mine[k] || blank(), th = state.theirs[k] || blank();
@@ -2301,9 +2310,13 @@ function sharedSide(k) {
   return mi.shared ? "mine" : "theirs";
 }
 
+/* Multi-select, OR, like the two rows below it -- and the three buckets
+   partition the shared set, so OR here is exactly a union of disjoint parts
+   with no double counting to reason about. An empty set is "Everyone". */
 function applySharedFilter(keys) {
-  if (sharedFilter === "all") return keys;
-  return keys.filter(function (k) { return sharedSide(k) === sharedFilter; });
+  var want = Object.keys(authorPick);
+  if (!want.length) return keys;
+  return keys.filter(function (k) { return want.indexOf(sharedSide(k)) >= 0; });
 }
 
 /* The kinds the adapters actually emit: movie, show, anime, anime film. A map
@@ -2317,11 +2330,95 @@ function kindLabel(k) {
   return k ? k.charAt(0).toUpperCase() + k.slice(1) : "Other";
 }
 
-/* Shared across the three segments on purpose -- "show me the shows" is a mood
-   that outlasts a tab switch -- but reset in showList whenever the chosen kind
-   is absent from the segment you have landed on, so it can never strand you in
-   front of an empty list with no chip on screen to explain it. */
-var kindFilter = "all";
+/* The list sheet filters by *group*, not by raw kind. Jikan splits anime into
+   `anime` and `anime film`, which is a true distinction in the data and a
+   useless one on a phone: two chips a thumb's width apart, each holding half
+   the answer to "show me the anime". One group, both kinds. Films and shows
+   are one-to-one, and anything a future source emits lands in a group of its
+   own rather than vanishing -- same contract as kindLabel above. */
+var KIND_GROUPS = [
+  { id: "movie", label: "Films", kinds: ["movie"] },
+  { id: "show", label: "Shows", kinds: ["show"] },
+  { id: "anime", label: "Anime", kinds: ["anime", "anime film"] }
+];
+
+var KIND_TO_GROUP = {};
+KIND_GROUPS.forEach(function (g) {
+  g.kinds.forEach(function (k) { KIND_TO_GROUP[k] = g.id; });
+});
+
+function groupOf(kind) {
+  if (!kind) return null;
+  return KIND_TO_GROUP[kind] || kind;
+}
+
+/* Both facets are multi-select with OR *within* a facet and AND *across* them:
+   {Anime, Films} + {Comedy, Horror} reads as "anime or films, that are comedy
+   or horror". This is the faceted-search convention everywhere from a storefront
+   to Letterboxd, and the alternative -- OR across facets -- makes every added
+   chip return more rows, which is not what pressing a filter means.
+
+   An empty set means "no constraint", so there is no sentinel value to keep in
+   step with the chips. Shared across the three segments on purpose -- "show me
+   the anime" is a mood that outlasts a tab switch -- but pruned in showList
+   whenever a chosen value is absent from the segment you have landed on, so a
+   filter can never strand you in front of an empty list with nothing on screen
+   to explain it. */
+var kindPick = {};
+var genrePick = {};
+
+/* The genre row is collapsed by default. Type is four chips; genre is twenty-odd,
+   and a facet that pushes the list itself off the screen has cost more than it
+   paid. The pill carries its own active count so a collapsed row is never a
+   filter you have forgotten you left on. */
+var genreOpen = false;
+
+function picked(set) { return Object.keys(set); }
+
+function groupsIn(keys) {
+  var seen = {};
+  keys.forEach(function (k) {
+    var g = groupOf((mediaCache[k] || {}).kind);
+    if (g) seen[g] = (seen[g] || 0) + 1;
+  });
+  return seen;
+}
+
+function genresIn(keys) {
+  var seen = {};
+  keys.forEach(function (k) {
+    ((mediaCache[k] || {}).genres || []).forEach(function (g) {
+      seen[g] = (seen[g] || 0) + 1;
+    });
+  });
+  return seen;
+}
+
+function applyKindPick(keys) {
+  var want = picked(kindPick);
+  if (!want.length) return keys;
+  return keys.filter(function (k) {
+    return want.indexOf(groupOf((mediaCache[k] || {}).kind)) >= 0;
+  });
+}
+
+function applyGenrePick(keys) {
+  var want = picked(genrePick);
+  if (!want.length) return keys;
+  return keys.filter(function (k) {
+    var have = (mediaCache[k] || {}).genres || [];
+    for (var i = 0; i < want.length; i++) if (have.indexOf(want[i]) >= 0) return true;
+    return false;
+  });
+}
+
+/* Clears every facet on the sheet, author row included -- a "Clear" that left
+   one row lit would be the worst of the three states available. */
+function clearFacets() {
+  authorPick = {};
+  kindPick = {};
+  genrePick = {};
+}
 
 function kindsIn(keys) {
   var seen = {};
@@ -2406,9 +2503,10 @@ function showList(mode, toTop) {
       [["all", "Everyone"], ["both", "Both"], ["mine", "Only me"],
        ["theirs", "Only " + otherName()]]
         .map(function (p) {
-          return '<div class="fch' + (sharedFilter === p[0] ? " on" : "") +
-            '" data-sf="' + p[0] + '">' + esc(p[1]) +
-            (tally[p[0]] ? " " + tally[p[0]] : "") + "</div>";
+          var on = p[0] === "all" ? !Object.keys(authorPick).length : !!authorPick[p[0]];
+          return '<div class="fch' + (on ? " on" : "") + '" role="button" ' +
+            'aria-pressed="' + (on ? "true" : "false") + '" data-sf="' + p[0] + '">' +
+            esc(p[1]) + (tally[p[0]] ? " " + tally[p[0]] : "") + "</div>";
         }).join("") + "</div>";
   }
 
@@ -2426,20 +2524,53 @@ function showList(mode, toTop) {
         showList(n.dataset.m, true);
       };
     });
+    /* Every facet tap clears the pending confirms and undo notes for the same
+       reason a segment switch does: the row they referred to may not be on
+       screen after the repaint, and a confirm whose subject has gone is a tap
+       in the dark. */
+    function facetTap(fn, toTop) {
+      passing = null; passedNote = null; secondedNote = null;
+      removing = null; removedNote = null;
+      fn();
+      showList(null, toTop);
+    }
     Array.prototype.forEach.call(body.querySelectorAll("[data-kf]"), function (n) {
       n.onclick = function () {
-        kindFilter = n.getAttribute("data-kf");
-        passing = null; passedNote = null; secondedNote = null;
-        removing = null; removedNote = null;
-        showList(null, true);
+        var g = n.getAttribute("data-kf");
+        facetTap(function () {
+          // "All types" is not a value but the absence of one, so it clears
+          // rather than joining the set it sits beside.
+          if (g === "all") kindPick = {};
+          else if (kindPick[g]) delete kindPick[g];
+          else kindPick[g] = 1;
+        }, true);
       };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-gf]"), function (n) {
+      n.onclick = function () {
+        var g = n.getAttribute("data-gf");
+        facetTap(function () {
+          if (genrePick[g]) delete genrePick[g];
+          else genrePick[g] = 1;
+        }, true);
+      };
+    });
+    /* Opening the disclosure changes no rows, so it keeps the scroll offset --
+       the one facet control that is not a change of what is being shown. */
+    Array.prototype.forEach.call(body.querySelectorAll("[data-gopen]"), function (n) {
+      n.onclick = function () { facetTap(function () { genreOpen = !genreOpen; }, false); };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll("[data-clearf]"), function (n) {
+      n.onclick = function () { facetTap(clearFacets, true); };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-sf]"), function (n) {
       n.onclick = function () {
-        sharedFilter = n.getAttribute("data-sf");
-        passing = null; passedNote = null; secondedNote = null;
-        removing = null; removedNote = null;
-        showList(null, true);
+        var s = n.getAttribute("data-sf");
+        facetTap(function () {
+          if (s === "all") authorPick = {};
+          else if (authorPick[s]) delete authorPick[s];
+          else authorPick[s] = 1;
+        }, true);
       };
     });
     Array.prototype.forEach.call(body.querySelectorAll("[data-ask]"), function (n) {
@@ -2556,7 +2687,7 @@ function showList(mode, toTop) {
   if (!keys.length) {
     paint('<p class="msg">' + (listMode === "mutual"
       ? "No matches yet. A title lands here once you have both swiped it right."
-      : listMode === "shared" && sharedFilter !== "all"
+      : listMode === "shared" && Object.keys(authorPick).length
         ? "Nothing on the shared list matches that filter."
         : "Nothing here yet.") + "</p>");
     return;
@@ -2572,28 +2703,79 @@ function showList(mode, toTop) {
        here and not up with the author chips. Counts are of what survived the
        author filter above, so the two rows nest outer-to-inner exactly as they
        read down the screen. */
-    var present = kindsIn(keys);
-    if (kindFilter !== "all" && !present[kindFilter]) kindFilter = "all";
-    var kindsHere = Object.keys(present).sort();
-    var kindRow = "";
-    // One kind is not a choice. A row of chips offering it would be furniture.
-    if (kindsHere.length > 1) {
-      kindRow = '<div class="lfil">' +
-        [["all", "All types", keys.length]].concat(kindsHere.map(function (c) {
-          return [c, kindLabel(c), present[c]];
-        })).map(function (p) {
-          return '<div class="fch' + (kindFilter === p[0] ? " on" : "") +
-            '" data-kf="' + esc(p[0]) + '">' + esc(p[1]) + " " + p[2] + "</div>";
-        }).join("") + "</div>";
-    }
-    var show = kindFilter === "all" ? keys : keys.filter(function (k) {
-      return (mediaCache[k] || {}).kind === kindFilter;
+    var present = groupsIn(keys);
+
+    /* Prune first, render second. A chip that is lit but matches nothing is the
+       one state that cannot be reasoned about from the screen. */
+    picked(kindPick).forEach(function (g) { if (!present[g]) delete kindPick[g]; });
+
+    /* The three canonical groups are always on screen, in a fixed order, even
+       at a count of zero -- dimmed and inert. Two reasons, both conventional:
+       a facet row that reorders or loses chips as the data under it changes is
+       a row no thumb can learn, and "this list has no anime in it" is an answer
+       worth showing rather than an absence to infer. Anything unexpected the
+       data contains is appended, where it can only ever add. */
+    var canon = KIND_GROUPS.map(function (g) { return g.id; });
+    var extra = Object.keys(present).filter(function (g) {
+      return canon.indexOf(g) < 0;
+    }).sort();
+
+    var typeChips = '<div class="fch' + (picked(kindPick).length ? "" : " on") +
+      '" data-kf="all">All types ' + keys.length + "</div>" +
+      canon.concat(extra).map(function (g) {
+        var n = present[g] || 0, grp = null;
+        KIND_GROUPS.forEach(function (x) { if (x.id === g) grp = x; });
+        var label = grp ? grp.label : kindLabel(g);
+        if (!n) return '<div class="fch off" aria-disabled="true">' + esc(label) + " 0</div>";
+        return '<div class="fch' + (kindPick[g] ? " on" : "") + '" role="button" ' +
+          'aria-pressed="' + (kindPick[g] ? "true" : "false") + '" data-kf="' + esc(g) +
+          '">' + esc(label) + " " + n + "</div>";
+      }).join("");
+
+    /* Genres are cross-filtered by the type chips above, so the counts on them
+       are what tapping would actually yield rather than a figure for the whole
+       list. Both facets therefore nest outer-to-inner exactly as they read down
+       the screen: author, then type, then genre. */
+    var byKind = applyKindPick(keys);
+    var genreCounts = genresIn(byKind);
+    var genreNamesHere = Object.keys(genreCounts).sort(function (a, b) {
+      return genreCounts[b] - genreCounts[a] || (a < b ? -1 : 1);
     });
-    /* Reachable only by a race -- the chips are built from this same set -- but
-       an empty list with a live chip row still needs a sentence rather than a
-       blank panel. */
+    // A selected genre stays on screen even when the type chips have filtered
+    // its last title away: it is the explanation for a short list.
+    picked(genrePick).forEach(function (g) {
+      if (genreNamesHere.indexOf(g) < 0) genreNamesHere.push(g);
+    });
+
+    var nGen = picked(genrePick).length;
+    var genrePill = genreNamesHere.length
+      ? '<div class="fch' + (nGen ? " on" : "") + '" role="button" ' +
+        'aria-expanded="' + (genreOpen ? "true" : "false") + '" data-gopen="1">Genre' +
+        (nGen ? " " + nGen : "") + (genreOpen ? " ⌃" : " ⌄") + "</div>"
+      : "";
+
+    var anyFacet = picked(kindPick).length || nGen ||
+      (listMode === "shared" && Object.keys(authorPick).length);
+    var clearPill = anyFacet
+      ? '<div class="fch clr" role="button" data-clearf="1">Clear</div>' : "";
+
+    var facetRow = '<div class="lfil">' + typeChips + genrePill + clearPill + "</div>";
+
+    if (genreOpen && genreNamesHere.length) {
+      facetRow += '<div class="gfil">' + genreNamesHere.map(function (g) {
+        return '<div class="fch' + (genrePick[g] ? " on" : "") + '" role="button" ' +
+          'aria-pressed="' + (genrePick[g] ? "true" : "false") + '" data-gf="' + esc(g) +
+          '">' + esc(g) + (genreCounts[g] ? " " + genreCounts[g] : "") + "</div>";
+      }).join("") + "</div>";
+    }
+
+    var show = applyGenrePick(byKind);
+
     if (!show.length) {
-      paint('<p class="msg">Nothing of that type on this list.</p>', kindRow);
+      paint('<p class="msg">' + (nGen
+        ? "Nothing on this list matches those filters. Genres match as OR, so " +
+          "adding another widens it; the type chips narrow it."
+        : "Nothing of that type on this list.") + "</p>", facetRow);
       return;
     }
     paint(listRows(show, listMode) + '<p class="credit">' + (listMode === "mutual"
@@ -2604,7 +2786,10 @@ function showList(mode, toTop) {
           "makes it a match, or handed back with the arrow, which leaves this list and stays " +
           "on theirs, privately. Your own requests carry neither: " + esc(otherName()) +
           " seconds those from their own phone. Matches carry neither either — you already agreed."
-        : "Yours alone. " + esc(otherName()) + " never sees this list.") + "</p>", kindRow);
+        : "Yours alone. " + esc(otherName()) + " never sees this list.") +
+      (show.length !== keys.length ? " Showing " + show.length + " of " + keys.length +
+        ". Chips within a row match as OR; the rows narrow each other." : "") +
+      "</p>", facetRow);
   });
 }
 
